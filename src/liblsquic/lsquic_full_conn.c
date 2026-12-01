@@ -3303,7 +3303,8 @@ write_is_possible (struct full_conn *conn)
 
     packet_out = lsquic_send_ctl_last_scheduled(&conn->fc_send_ctl, PNS_APP,
                                                         &conn->fc_path, 0);
-    return (packet_out && lsquic_packet_out_avail(packet_out) > 10)
+    return (packet_out && lsquic_packet_out_has_writeable_space(packet_out,
+                                                    WRITE_DISPATCH_MIN_SPACE))
         || lsquic_send_ctl_can_send(&conn->fc_send_ctl);
 }
 
