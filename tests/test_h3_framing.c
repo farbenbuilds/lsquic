@@ -274,19 +274,21 @@ struct test_objs {
     struct qpack_enc_hdl      qeh;
     struct qpack_dec_hdl      qdh;
     struct lsquic_hset_if     hsi_if;
+    unsigned                  created, discarded;
+    int                       refuse_hset;
+    int                       header_error;
+    int                       finalize_error;
 };
 
 struct test_dec_hset
 {
+    struct test_objs     *owner;
     struct lsxpack_header xhdr;
     char                 *buf;
     size_t                nalloc;
     unsigned              count;
     unsigned              finalized;
 };
-
-static int s_test_hset_header_error;
-static int s_test_hset_finalize_error;
 
 static int s_ack_written;
 
@@ -438,6 +440,7 @@ deinit_test_objs (struct test_objs *tobjs)
 {
     assert(!lsquic_malo_first(tobjs->eng_pub.enp_mm.malo.stream_frame));
     lsquic_qdh_cleanup(&tobjs->qdh);
+    assert(tobjs->created == tobjs->discarded);
     lsquic_send_ctl_cleanup(&tobjs->send_ctl);
     lsquic_malo_destroy(tobjs->conn_pub.packet_out_malo);
     lsquic_mm_cleanup(&tobjs->eng_pub.enp_mm);
@@ -449,10 +452,15 @@ deinit_test_objs (struct test_objs *tobjs)
 static void *
 test_create_hset (void *ctx, lsquic_stream_t *stream, int is_push_promise)
 {
+    struct test_objs *const owner = ctx;
     struct test_dec_hset *hset;
 
+    if (owner->refuse_hset)
+        return NULL;
     hset = calloc(1, sizeof(*hset));
     assert(hset);
+    hset->owner = owner;
+    ++owner->created;
     return hset;
 }
 
@@ -502,13 +510,13 @@ test_process_hset_header (void *hset_p, struct lsxpack_header *xhdr)
 
     if (xhdr)
     {
-        if (s_test_hset_header_error)
-            return 1;
+        if (hset->owner->header_error)
+            return hset->owner->header_error;
         ++hset->count;
     }
     else
     {
-        if (s_test_hset_finalize_error)
+        if (hset->owner->finalize_error)
             return 1;
         hset->finalized = 1;
     }
@@ -522,6 +530,8 @@ test_discard_hset (void *hset_p)
 {
     struct test_dec_hset *const hset = hset_p;
 
+    assert(hset->owner->discarded < hset->owner->created);
+    ++hset->owner->discarded;
     free(hset->buf);
     free(hset);
 }
@@ -543,7 +553,7 @@ use_test_hset_if_with_qpack (struct test_objs *tobjs,
 {
     lsquic_qdh_cleanup(&tobjs->qdh);
     tobjs->eng_pub.enp_hsi_if = &test_hset_if;
-    tobjs->eng_pub.enp_hsi_ctx = NULL;
+    tobjs->eng_pub.enp_hsi_ctx = tobjs;
     lsquic_qdh_init(&tobjs->qdh, &tobjs->lconn, 0, &tobjs->eng_pub,
                                 dyn_table_size, max_risked_streams);
     tobjs->conn_pub.u.ietf.qdh = &tobjs->qdh;
@@ -1851,6 +1861,69 @@ assert_hset_status (const struct test_dec_hset *hset, const char *status)
 }
 
 
+/* LSQ-001 rejects the request and leaves the same decoder usable. */
+static void
+assert_request_reset (struct test_objs *tobjs, struct lsquic_stream *stream,
+                                            unsigned code)
+{
+    static const unsigned char response[] = {
+        HQFT_HEADERS, 3, 0, 0, 0xD9,  /* Static :status: 200 */
+    };
+    static const unsigned char request[] = {
+        HQFT_HEADERS, 8, 0, 0, 0xD1, 0xD7, 0xC1, 0x50, 1, 'a',
+    };
+    const int server = !!(tobjs->lconn.cn_flags & LSCONN_SERVER);
+    struct lsquic_stream *sibling;
+    struct test_dec_hset *hset;
+    const unsigned created = code == HEC_REQUEST_REJECTED ? 0 : 1;
+    char byte;
+
+    /* FIN can report readiness even after a local close. */
+    assert(!!lsquic_stream_readable(stream)
+                            == !!(stream->stream_flags & STREAM_FIN_REACHED));
+    errno = 0;
+    assert(lsquic_stream_read(stream, &byte, 1) == -1);
+    assert(errno == EBADF);
+    assert(stream->stream_flags & STREAM_U_READ_DONE);
+    assert(stream->stream_flags & STREAM_U_WRITE_DONE);
+    assert(stream->sm_qflags & SMQF_SEND_RST);
+    assert(stream->error_code == code);
+    assert(!(stream->sm_qflags & (SMQF_ABORT_CONN | SMQF_QPACK_DEC)));
+    assert(!stream->sm_hblock_ctx);
+    assert(!lsquic_stream_get_hset(stream));
+    assert(tobjs->created == created && tobjs->discarded == created);
+    assert(TAILQ_EMPTY(&tobjs->qdh.qdh_decoder.qpd_hbrcs));
+    assert(!tobjs->qdh.qdh_decoder.qpd_n_blocked);
+    assert(!(tobjs->qdh.qdh_flags & (QDH_HSI_HEADER_ERROR
+                                | QDH_HSI_RESOURCE_ERROR | QDH_CONN_ABORTED)));
+    assert(s_abort_error.count == 0);
+
+    sibling = new_stream(tobjs, 4, 0x1000);
+    assert(0 == lsquic_stream_frame_in(sibling,
+            new_frame_in_ext(tobjs, 0, server ? sizeof(request) : sizeof(response),
+                                        1, server ? request : response)));
+    assert(lsquic_stream_readable(sibling));
+    assert(!lsquic_stream_is_reset(sibling));
+    hset = lsquic_stream_get_hset(sibling);
+    assert(hset);
+    if (server)
+    {
+        assert(hset->count == 4 && hset->finalized);
+        assert(hset->xhdr.name_len == 10);
+        assert(!memcmp(lsxpack_header_get_name(&hset->xhdr), ":authority", 10));
+        assert(hset->xhdr.val_len == 1);
+        assert(*lsxpack_header_get_value(&hset->xhdr) == 'a');
+    }
+    else
+        assert_hset_status(hset, "200");
+    assert(tobjs->created == created + 1 && tobjs->discarded == created);
+    test_discard_hset(hset);
+    lsquic_stream_destroy(sibling);
+    assert(tobjs->discarded == tobjs->created);
+    assert(s_abort_error.count == 0);
+}
+
+
 static void
 assert_initial_header_error (struct lsquic_stream *stream)
 {
@@ -2302,7 +2375,7 @@ test_header_completion_error (enum header_completion_error error, int fin)
     switch (error)
     {
     case HCE_FINALIZE:
-        s_test_hset_finalize_error = 1;
+        tobjs.finalize_error = 1;
         break;
     case HCE_DELIVERY:
         /* Force lsquic_stream_uh_in() to reject the completed set. */
@@ -2322,32 +2395,30 @@ test_header_completion_error (enum header_completion_error error, int fin)
     }
     frame = new_frame_in_ext(&tobjs, 3, 2, fin, input + 3);
     assert(0 == lsquic_stream_frame_in(stream, frame));
-    assert(lsquic_stream_readable(stream));
+    tobjs.finalize_error = 0;
     if (error == HCE_FINALIZE)
-    {
-        assert(s_abort_error.count == 1);
-        assert(s_abort_error.is_app == 1);
-        assert(s_abort_error.error_code == HEC_MESSAGE_ERROR);
-    }
+        assert_request_reset(&tobjs, stream, HEC_MESSAGE_ERROR);
     else
+    {
+        assert(lsquic_stream_readable(stream));
         assert(s_abort_error.count == 0);
+        assert(stream->sm_qflags & SMQF_ABORT_CONN);
+    }
     assert(stream->read_offset == sizeof(input));
     assert(stream->sm_hq_filter.hqfi_left == 0);
     assert(stream->sm_hq_filter.hqfi_state == HQFI_STATE_FRAME_HEADER_BEGIN);
     assert(stream->sm_hq_filter.hqfi_flags & HQFI_FLAG_ERROR);
-    assert(stream->sm_qflags & SMQF_ABORT_CONN);
     assert(TAILQ_FIRST(&tobjs.conn_pub.service_streams) == stream);
     assert(!(stream->sm_qflags & SMQF_QPACK_DEC));
     assert(!stream->sm_hblock_ctx);
     assert(TAILQ_EMPTY(&tobjs.qdh.qdh_decoder.qpd_hbrcs));
     assert(count_hsets(stream) == (error == HCE_DECODER_WRITE));
 
-    s_test_hset_finalize_error = 0;
     stream->sm_bflags |= SMBF_USE_HEADERS;
     decoder->stream_flags &= ~STREAM_U_WRITE_DONE;
-    if (error != HCE_DECODER_WRITE)
+    if (error == HCE_DELIVERY)
         assert_initial_header_error(stream);
-    else
+    else if (error == HCE_DECODER_WRITE)
     {
         /* Claim the delivered set, then exercise the filtered-read path.
          * The buffered next HEADERS must not start decoding after ERROR.
@@ -2972,7 +3043,7 @@ test_reading_zero_size_data_frame_scenario3 (void)
 
 static void
 expect_header_block_result (struct lsxpack_header *hdrs, unsigned count,
-                            int expect_abort,
+                            int expect_reset,
                             unsigned long long content_len, int initial_errno)
 {
     struct test_objs sender, receiver;
@@ -3014,26 +3085,29 @@ expect_header_block_result (struct lsxpack_header *hdrs, unsigned count,
     s = lsquic_stream_frame_in(recv_stream, frame);
     assert(0 == s);
 
-    if (expect_abort)
+    if (expect_reset)
     {
-        assert(lsquic_stream_readable(recv_stream));
-        assert(s_abort_error.count == 1);
-        assert(s_abort_error.is_app == 1);
-        assert(s_abort_error.error_code == HEC_MESSAGE_ERROR);
-
-        hset = lsquic_stream_get_hset(recv_stream);
-        assert(hset == NULL);
+        assert_request_reset(&receiver, recv_stream, HEC_MESSAGE_ERROR);
     }
     else
     {
+        /* LSQ-001 leaves body length enforcement to the application. */
+        char expected[32];
+        const int len = snprintf(expected, sizeof(expected), "%llu", content_len);
+        assert(len > 0 && (size_t) len < sizeof(expected));
         assert(s_abort_error.count == 0);
-        assert(recv_stream->sm_bflags & SMBF_VERIFY_CL);
-        assert(recv_stream->sm_cont_len == content_len);
-
+        assert(lsquic_stream_readable(recv_stream));
+        assert(!lsquic_stream_is_reset(recv_stream));
+        assert(!(recv_stream->sm_bflags & SMBF_VERIFY_CL));
         hset = lsquic_stream_get_hset(recv_stream);
         assert(hset != NULL);
         assert(hset->count == count);
         assert(hset->finalized);
+        assert(hset->xhdr.name_len == 14);
+        assert(!memcmp(lsxpack_header_get_name(&hset->xhdr), "content-length", 14));
+        assert(hset->xhdr.val_len == len);
+        assert(!memcmp(lsxpack_header_get_value(&hset->xhdr), expected, len));
+        assert(receiver.created == 1 && receiver.discarded == 0);
         test_discard_hset(hset);
     }
 
@@ -3047,7 +3121,7 @@ expect_header_block_result (struct lsxpack_header *hdrs, unsigned count,
 
 
 static void
-expect_header_block_abort (struct lsxpack_header *hdrs, unsigned count)
+expect_header_block_reset (struct lsxpack_header *hdrs, unsigned count)
 {
     expect_header_block_result(hdrs, count, 1, 0, 0);
 }
@@ -3072,7 +3146,7 @@ test_invalid_content_length_is_rejected (void)
         { XHDR("content-length", "xyz") },
     };
 
-    expect_header_block_abort(req_hdrs_arr,
+    expect_header_block_reset(req_hdrs_arr,
                 sizeof(req_hdrs_arr) / sizeof(req_hdrs_arr[0]));
 }
 
@@ -3106,7 +3180,7 @@ test_conflicting_content_length_is_rejected (void)
         { XHDR("content-length", "2") },
     };
 
-    expect_header_block_abort(req_hdrs_arr,
+    expect_header_block_reset(req_hdrs_arr,
                 sizeof(req_hdrs_arr) / sizeof(req_hdrs_arr[0]));
 }
 
@@ -3127,11 +3201,11 @@ test_invalid_content_length_syntax_is_rejected (void)
         { XHDR("content-length", "") },
     };
 
-    expect_header_block_abort(plus_arr,
+    expect_header_block_reset(plus_arr,
                                 sizeof(plus_arr) / sizeof(plus_arr[0]));
-    expect_header_block_abort(space_arr,
+    expect_header_block_reset(space_arr,
                                 sizeof(space_arr) / sizeof(space_arr[0]));
-    expect_header_block_abort(empty_arr,
+    expect_header_block_reset(empty_arr,
                                 sizeof(empty_arr) / sizeof(empty_arr[0]));
 }
 
@@ -3245,12 +3319,12 @@ test_content_length_overflow_is_rejected (void)
         { XHDR("content-length", "18446744073709551616") },
     };
 
-    expect_header_block_abort(hdrs, sizeof(hdrs) / sizeof(hdrs[0]));
+    expect_header_block_reset(hdrs, sizeof(hdrs) / sizeof(hdrs[0]));
 }
 
 
 static void
-test_header_processing_error_stays_message_error (void)
+test_header_rejection (int header_error)
 {
     struct test_objs sender, receiver;
     struct lsquic_stream *send_stream, *recv_stream;
@@ -3291,16 +3365,28 @@ test_header_processing_error_stays_message_error (void)
     use_test_hset_if(&receiver);
     recv_stream = new_stream(&receiver, 0, 0x1000);
 
-    s_test_hset_header_error = 1;
+    receiver.refuse_hset = header_error == 0;
+    receiver.header_error = header_error;
     frame = new_frame_in_ext(&receiver, 0, nw, fin, buf);
     s = lsquic_stream_frame_in(recv_stream, frame);
     assert(0 == s);
 
-    assert(lsquic_stream_readable(recv_stream));
-    assert(s_abort_error.count == 1);
-    assert(s_abort_error.is_app == 1);
-    assert(s_abort_error.error_code == HEC_MESSAGE_ERROR);
-    s_test_hset_header_error = 0;
+    receiver.refuse_hset = 0;
+    receiver.header_error = 0;
+    if (header_error < 0)
+    {
+        /* A negative callback result is still connection-fatal. */
+        assert(lsquic_stream_readable(recv_stream));
+        assert(s_abort_error.count == 1);
+        assert(s_abort_error.is_app == 1);
+        assert(s_abort_error.error_code == HEC_MESSAGE_ERROR);
+        assert(recv_stream->sm_qflags & SMQF_ABORT_CONN);
+        assert(!(recv_stream->sm_qflags & SMQF_SEND_RST));
+        assert(receiver.created == 1 && receiver.discarded == 1);
+    }
+    else
+        assert_request_reset(&receiver, recv_stream,
+                    header_error ? HEC_MESSAGE_ERROR : HEC_REQUEST_REJECTED);
 
     lsquic_stream_destroy(recv_stream);
     deinit_test_objs(&receiver);
@@ -3308,6 +3394,15 @@ test_header_processing_error_stays_message_error (void)
     deinit_test_objs(&sender);
 
     stream_ctor_flags &= ~SCF_IETF;
+}
+
+
+static void
+test_header_processing_error_stays_message_error (void)
+{
+    test_header_rejection(0);
+    test_header_rejection(1);
+    test_header_rejection(-1);
 }
 
 
