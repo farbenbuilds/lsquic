@@ -1471,6 +1471,7 @@ test_final_headers_wait_for_encoder (void)
     callbacks.on_write = headers_on_write;
     tobjs.stream_if = &callbacks;
     stream = new_stream(&tobjs, 0, 0x1000);
+    assert(tobjs.qeh.qeh_encoder.qpe_cur_max_capacity == 0);
     assert(0 == lsquic_stream_send_headers(stream, &early_headers, 0));
     assert(SSHS_BEGIN == stream->sm_send_headers_state);
 

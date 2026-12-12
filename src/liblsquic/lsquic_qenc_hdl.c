@@ -380,11 +380,14 @@ qeh_write_headers (struct qpack_enc_hdl *qeh, lsquic_stream_id_t stream_id,
     int i, s, write_to_stream, header_started;
     enum lsqpack_enc_flags enc_flags;
     enum qwh_status retval;
+    const size_t enc_capacity = (size_t) qeh->qeh_encoder.qpe_cur_max_capacity * 2;
+    /* Static-only QPACK still needs a valid pointer with zero writable bytes. */
+    const size_t storage = enc_capacity ? enc_capacity : 1;
 #ifndef WIN32
-    unsigned char enc_buf[ qeh->qeh_encoder.qpe_cur_max_capacity * 2 ];
+    unsigned char enc_buf[storage];
 #else
     unsigned char *enc_buf;
-    enc_buf = _malloca(qeh->qeh_encoder.qpe_cur_max_capacity * 2);
+    enc_buf = _malloca(storage);
     if (!enc_buf)
         return QWH_ERR;
 #endif
@@ -425,7 +428,7 @@ qeh_write_headers (struct qpack_enc_hdl *qeh, lsquic_stream_id_t stream_id,
     {
         if (headers->headers[i].buf == NULL)
             continue;
-        enc_sz = qeh->qeh_encoder.qpe_cur_max_capacity * 2;
+        enc_sz = enc_capacity;
         hea_sz = end - p;
         st = lsqpack_enc_encode(&qeh->qeh_encoder, enc_buf, &enc_sz, p,
                                 &hea_sz, &headers->headers[i], enc_flags);
