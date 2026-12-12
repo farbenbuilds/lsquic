@@ -2170,6 +2170,13 @@ test_blocked_trailer_late_fin (unsigned suffix_size, int insert,
             new_frame_in_ext(&tobjs, sizeof(input) + suffix_size, 0, 1, suffix)));
     assert(stream->stream_flags & STREAM_FIN_RECVD);
     assert(stream->sm_fin_off == sizeof(input) + suffix_size);
+    if (use_hash && suffix_size == 0)
+    {
+        const struct data_frame *const fin =
+            data_in_if->di_get_frame(stream->data_in, stream->read_offset);
+        assert(fin && fin->df_fin && fin->df_data);
+        assert(fin->df_read_off == fin->df_size);
+    }
     for (i = 0; i < 3; ++i)
     {
         errno = 0;
