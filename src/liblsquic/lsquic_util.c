@@ -104,22 +104,18 @@ lsquic_time_now (void)
 int
 lsquic_is_zero (const void *pbuf, size_t bufsz)
 {
-    const unsigned char *buf, *end;
-    const unsigned long *buf_ul;
-    unsigned n_ul;
-    unsigned long n_non_zero;
+    const unsigned char *buf = pbuf;
+    unsigned long word, n_non_zero = 0;
 
-    buf = pbuf;
-    end = buf + bufsz;
-    buf_ul = (unsigned long *) buf;
-    n_ul = bufsz / sizeof(buf_ul[0]);
-    buf += n_ul * sizeof(buf_ul[0]);
-    n_non_zero = 0;
-
-    while (n_ul--)
-        n_non_zero |= buf_ul[n_ul];
-
-    while (buf < end)
+    /* Transport parameters can start at any byte alignment. */
+    while (bufsz >= sizeof(word))
+    {
+        memcpy(&word, buf, sizeof(word));
+        n_non_zero |= word;
+        buf += sizeof(word);
+        bufsz -= sizeof(word);
+    }
+    while (bufsz--)
         n_non_zero |= *buf++;
 
     return n_non_zero == 0;
