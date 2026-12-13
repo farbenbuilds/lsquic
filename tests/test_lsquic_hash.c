@@ -11,6 +11,7 @@
 
 #include "lsquic.h"
 #include "lsquic_hash.h"
+#include "lsquic_xxhash.h"
 
 
 struct widget
@@ -19,6 +20,22 @@ struct widget
     struct lsquic_hash_elem hash_el;
     char            data[30];
 };
+
+
+static void
+test_unaligned_hash (void)
+{
+    uint64_t words[6];
+    unsigned char *const bytes = (unsigned char *) words;
+    size_t len;
+
+    memset(words, 0xA5, sizeof(words));
+    for (len = 1; len < sizeof(words); ++len)
+    {
+        assert(XXH32(bytes, len, 1) == XXH32(bytes + 1, len, 1));
+        assert(XXH64(bytes, len, 1) == XXH64(bytes + 1, len, 1));
+    }
+}
 
 
 int
@@ -30,6 +47,7 @@ main (int argc, char **argv)
     struct widget *widgets, *widget;
 
     assert(0 == lsquic_global_init(LSQUIC_GLOBAL_CLIENT));
+    test_unaligned_hash();
     hash = lsquic_hash_create();
 
     if (argc > 1)

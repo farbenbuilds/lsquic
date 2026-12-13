@@ -530,7 +530,8 @@ setup_data_frame (struct hash_data_in *hdi, const uint64_t read_offset,
     else if ((hdi->hdi_flags & HDI_FIN) && read_offset == hdi->hdi_fin_off)
     {
         hdi->hdi_last_block             = block;
-        hdi->hdi_data_frame.df_data     = NULL;
+        /* Readers add df_read_off even for a FIN with no payload. */
+        hdi->hdi_data_frame.df_data     = block->db_data;
         hdi->hdi_data_frame.df_offset   = block->db_off;
         hdi->hdi_data_frame.df_read_off = offset;
         hdi->hdi_data_frame.df_size     = offset;
@@ -555,8 +556,9 @@ hash_di_get_frame (struct data_in *data_in, uint64_t read_offset)
     {
         if ((hdi->hdi_flags & HDI_FIN) && read_offset == hdi->hdi_fin_off)
         {
+            static const unsigned char empty[] = "";
             hdi->hdi_last_block             = NULL;
-            hdi->hdi_data_frame.df_data     = NULL;
+            hdi->hdi_data_frame.df_data     = empty;
             hdi->hdi_data_frame.df_offset   = read_offset -
                                                     read_offset % DB_DATA_SIZE;
             hdi->hdi_data_frame.df_read_off = 0;

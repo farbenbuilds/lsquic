@@ -21,6 +21,8 @@
 #include "lsquic_sizes.h"
 #include "lsquic_logger.h"
 #include "lsquic_trans_params.h"
+#include "lsquic_int_types.h"
+#include "lsquic_util.h"
 
 #define ENC_BUF_SZ 0x1000
 
@@ -291,7 +293,25 @@ test_oversized_param_len (void)
     struct transport_params params;
 
     assert(lsquic_tp_decode(buf, sizeof(buf), 0, &params) < 0);
-    assert(lsquic_tp_decode_27(buf, sizeof(buf), 0, &params) < 0);
+}
+
+
+static void
+test_unaligned_zero_scan (void)
+{
+    unsigned long words[4] = { 0 };
+    unsigned char *const bytes = (unsigned char *) words + 1;
+    const size_t len = sizeof(words) - 2;
+    size_t i;
+
+    assert(lsquic_is_zero(bytes, len));
+    for (i = 0; i < len; ++i)
+    {
+        bytes[i] = 1;
+        assert(!lsquic_is_zero(bytes, len));
+        assert(lsquic_is_zero(bytes, i));
+        bytes[i] = 0;
+    }
 }
 
 
@@ -301,6 +321,7 @@ main (int argc, char **argv)
     unsigned i;
     int opt;
 
+    test_unaligned_zero_scan();
     while (-1 != (opt = getopt(argc, argv, "d:l:")))
     {
         switch (opt)
